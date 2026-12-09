@@ -24,7 +24,7 @@ pub enum AppError {
     /// 主机密钥校验未通过。携带指纹等上下文，由会话线程转成状态事件让前端弹窗确认；
     /// 属于不可重试错误（自动重连只会反复失败）。
     #[error("主机密钥校验未通过")]
-    HostKey(HostKeyInfo),
+    HostKey(Box<HostKeyInfo>),
 
     #[error("I/O 错误：{0}")]
     Io(#[from] std::io::Error),

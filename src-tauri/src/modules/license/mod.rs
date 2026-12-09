@@ -1,7 +1,7 @@
 //! 激活码授权（Git 同步的门控）。
 //!
 //! 授权能力来自 [`zely_license`]（<https://github.com/willasn/zely-issuance>），
-//! 以 cargo git 依赖按 tag 引入，服务端为 <https://zely.dev>。本模块负责：
+//! 以 cargo git 依赖按 tag 引入，服务端为 <https://www.panpan.space>。本模块负责：
 //! - 本地授权状态读写（配置目录下的 `license.json`，带 HMAC 完整性保护）
 //! - 激活码在线激活、离线凭证验签、临近到期时静默续签
 //! - 向设置 / Git 同步界面提供可展示的状态
@@ -24,10 +24,10 @@ use crate::error::{AppError, AppResult};
 use zely_license as zely;
 use zely::Entitlement;
 
-/// 授权服务地址。
+/// 授权服务地址（根域 `panpan.space` 未解析，必须带 `www`）。
 const BASE_URL: &str = match option_env!("ZELY_LICENSE_BASE_URL") {
     Some(url) => url,
-    None => "https://zely.dev",
+    None => "https://www.panpan.space",
 };
 
 /// 构建期注入的公钥（未注入时为空）。

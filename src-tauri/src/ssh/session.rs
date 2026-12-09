@@ -516,7 +516,7 @@ impl RunContext {
                         let auth_failed = matches!(e, AppError::Auth(_));
                         // 主机密钥未通过时把指纹上下文带给前端，由它弹信任确认框
                         let host_key = match &e {
-                            AppError::HostKey(info) => Some(info.clone()),
+                            AppError::HostKey(info) => Some((**info).clone()),
                             _ => None,
                         };
                         self.set_state(SessionState::Error {

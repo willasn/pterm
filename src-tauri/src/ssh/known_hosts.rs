@@ -237,7 +237,7 @@ pub fn verify(
                 log::info!("已信任 {host}:{port} 的主机密钥（{key_type} {fingerprint}）");
                 Ok(info)
             } else {
-                Err(AppError::HostKey(info))
+                Err(AppError::HostKey(Box::new(info)))
             }
         }
         HostKeyStatus::Mismatch { .. } => {
@@ -246,7 +246,7 @@ pub fn verify(
                 log::warn!("已按用户确认覆盖 {host}:{port} 的主机密钥（{key_type} {fingerprint}）");
                 Ok(info)
             } else {
-                Err(AppError::HostKey(info))
+                Err(AppError::HostKey(Box::new(info)))
             }
         }
     }
@@ -310,7 +310,7 @@ pub fn verify_session_strict(
 ) -> AppResult<()> {
     match verify_session(sess, host, port, policy) {
         Ok(_) => Ok(()),
-        Err(AppError::HostKey(info)) => {
+        Err(AppError::HostKey(Box::new(info))) => {
             let reason = match &info.status {
                 HostKeyStatus::Mismatch { .. } => {
                     "主机密钥已变更，存在中间人风险；请在终端中连接该主机并确认后再试"

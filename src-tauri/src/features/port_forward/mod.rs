@@ -259,7 +259,9 @@ impl PortForwardManager {
                 &session,
                 &bind_host,
                 request.bind_port,
-                target.as_ref().expect("本地转发必有目标"),
+                target
+                    .as_ref()
+                    .ok_or_else(|| AppError::Forward("本地转发缺少目标地址".into()))?,
                 &stop,
                 &accepted,
             )?,
@@ -274,7 +276,9 @@ impl PortForwardManager {
                 &session,
                 &bind_host,
                 request.bind_port,
-                target.as_ref().expect("远程转发必有目标"),
+                target
+                    .as_ref()
+                    .ok_or_else(|| AppError::Forward("远程转发缺少目标地址".into()))?,
                 &stop,
                 &accepted,
             )?,
