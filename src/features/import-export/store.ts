@@ -2,7 +2,14 @@ import { useSyncExternalStore } from "react";
 import { errorText, featureFlags, toast } from "../../lib/legacy";
 import { refresh as refreshConnections } from "../connections/store";
 import { ipc } from "../ipc/api";
-import type { ImportExportDefaults, ImportFormat, ImportReport } from "./types";
+import { ask } from "../util/util";
+import type {
+  BackupImportReport,
+  BackupReport,
+  ImportExportDefaults,
+  ImportFormat,
+  ImportReport,
+} from "./types";
 
 /**
  * 连接导入导出的状态与行为（由原 src/legacy/import_export.ts 迁移而来）。
@@ -33,6 +40,11 @@ export interface ImportExportState {
   importPath: string;
   report: ImportReport | null;
   lastError: string | null;
+  /** 完整备份：导出 / 导入进行中 */
+  backupBusy: boolean;
+  /** 最近一次完整备份导入的结果 */
+  backupReport: BackupImportReport | null;
+  backupError: string | null;
   open: boolean;
 }
 
@@ -46,6 +58,9 @@ const initialState: ImportExportState = {
   importPath: "",
   report: null,
   lastError: null,
+  backupBusy: false,
+  backupReport: null,
+  backupError: null,
   open: false,
 };
 
@@ -217,27 +232,128 @@ export async function exportTo(): Promise<void> {
   }
 }
 
-export async function pickFile(): Promise<void> {
+/** 打开系统文件选择框，返回所选路径（取消返回 null）。 */
+async function pickOpenPath(title: string, defaultPath: string): Promise<string | null> {
   const dialog = dialogApi();
   if (!dialog || typeof dialog.open !== "function") {
     toast("当前环境不支持文件选择对话框", "error");
-    return;
+    return null;
   }
-  let picked: string | string[] | null = null;
   try {
-    picked = await dialog.open({
-      title: "选择要导入的文件",
+    const picked = await dialog.open({
+      title,
       multiple: false,
       directory: false,
-      defaultPath: state.importPath || sshConfigPath(),
+      defaultPath,
+    });
+    const path = Array.isArray(picked) ? picked[0] : picked;
+    return typeof path === "string" && path ? path : null;
+  } catch (err) {
+    toast(errorText(err), "error");
+    return null;
+  }
+}
+
+export async function pickFile(): Promise<void> {
+  const path = await pickOpenPath("选择要导入的文件", state.importPath || sshConfigPath());
+  if (!path) return;
+  setState({ importPath: path, report: null });
+}
+
+// ---------------------------------------------------------------------------
+// 完整备份（连接 + 凭据 + 片段 + 设置）
+// ---------------------------------------------------------------------------
+
+export async function backupExportTo(): Promise<void> {
+  if (state.backupBusy) return;
+  const dialog = dialogApi();
+  if (!dialog || typeof dialog.save !== "function") {
+    toast("当前环境不支持文件保存对话框", "error");
+    return;
+  }
+  let target: string | null = null;
+  try {
+    target = await dialog.save({
+      title: "导出完整备份",
+      defaultPath: joinPath(homeDir(), "pterm-backup.json"),
     });
   } catch (err) {
     toast(errorText(err), "error");
     return;
   }
-  const path = Array.isArray(picked) ? picked[0] : picked;
+  if (!target) return;
+  setState({ backupBusy: true, backupError: null });
+  try {
+    const info = (await ipc.backupExport(target)) as BackupReport;
+    const secrets = info.has_secrets ? "，含加密凭据" : "，不含凭据";
+    toast(`已导出完整备份：${info.connections} 个连接、${info.snippets} 个片段${secrets}`, "ok");
+  } catch (err) {
+    const message = errorText(err);
+    setState({ backupError: message });
+    toast(message, "error");
+  } finally {
+    setState({ backupBusy: false });
+  }
+}
+
+/** 选择完整备份并覆盖恢复。确认后执行，成功后重新加载配置 / 片段 / 保险库状态。 */
+export async function pickBackupAndImport(): Promise<void> {
+  if (state.backupBusy) return;
+  const path = await pickOpenPath("选择完整备份文件", joinPath(homeDir(), "pterm-backup.json"));
   if (!path) return;
-  setState({ importPath: path, report: null });
+
+  const ok = await ask(
+    "导入完整备份会覆盖本机现有的连接、凭据、命令片段与全部设置，且无法撤销。导入前会自动备份当前数据，确定继续？",
+    { title: "导入完整备份", okText: "覆盖导入", kind: "danger" }
+  );
+  if (!ok) return;
+
+  setState({ backupBusy: true, backupError: null });
+  try {
+    const report = (await ipc.backupImport(path)) as BackupImportReport;
+    setState({ backupReport: report, backupError: null });
+    const secrets =
+      report.secrets === "imported_locked"
+        ? "凭据已导入，需用备份时的主密码解锁"
+        : report.secrets === "imported_unlocked"
+          ? "凭据已导入并保持解锁"
+          : report.secrets === "unchanged"
+            ? "凭据与本机一致"
+            : "备份不含凭据";
+    toast(`已恢复 ${report.connections} 个连接、${report.snippets} 个片段；${secrets}`, "ok");
+    await reloadAfterRestore();
+  } catch (err) {
+    const message = errorText(err);
+    setState({ backupReport: null, backupError: message });
+    toast(message, "error");
+  } finally {
+    setState({ backupBusy: false });
+  }
+}
+
+/** 导入后让界面重新读取配置 / 片段 / 保险库状态（动态 import 避免模块环）。 */
+async function reloadAfterRestore(): Promise<void> {
+  try {
+    const { applyConfig } = await import("../app/store");
+    const config = await ipc.getConfig();
+    applyConfig(config);
+    await refreshConnections();
+  } catch (err) {
+    console.error("[import-export] 重新加载配置失败", err);
+  }
+  try {
+    const { refresh: refreshSnippets } = await import("../snippets/store");
+    await refreshSnippets();
+  } catch (err) {
+    console.error("[import-export] 刷新命令片段失败", err);
+  }
+  // 保险库被备份覆盖时会重新加锁，这里会弹出主密码弹窗
+  try {
+    const { refresh: refreshVault } = await import("../vault/store");
+    await refreshVault();
+  } catch (err) {
+    console.error("[import-export] 刷新保险库状态失败", err);
+  }
 }
 
 export async function runImport(): Promise<void> {
@@ -269,7 +385,7 @@ export function openPanel(): void {
     toast("配置导入导出已关闭，请在「设置 → 功能开关」中启用", "info");
     return;
   }
-  setState({ open: true, report: null, lastError: null });
+  setState({ open: true, report: null, lastError: null, backupReport: null, backupError: null });
   void loadDefaults().then(() => refresh());
 }
 
@@ -288,6 +404,8 @@ export function setEnabledFromConfig(config: unknown): void {
       importPath: "",
       report: null,
       lastError: null,
+      backupReport: null,
+      backupError: null,
     });
     return;
   }

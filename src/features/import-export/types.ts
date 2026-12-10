@@ -19,3 +19,26 @@ export interface ImportExportDefaults {
   home_dir: string;
   ssh_config_path: string;
 }
+
+/** 完整备份导出结果（由后端 backup_export 返回）。 */
+export interface BackupReport {
+  path: string;
+  connections: number;
+  snippets: number;
+  /** 是否包含加密保险库中的凭据 */
+  has_secrets: boolean;
+  bytes: number;
+}
+
+/** 完整备份导入结果（由后端 backup_import 返回）。 */
+export interface BackupImportReport {
+  path: string;
+  /** 覆盖前自动保存的本机数据备份路径 */
+  safety_path: string | null;
+  connections: number;
+  snippets: number;
+  settings_restored: boolean;
+  /** imported_unlocked | imported_locked | unchanged | absent */
+  secrets: "imported_unlocked" | "imported_locked" | "unchanged" | "absent";
+  warnings: string[];
+}

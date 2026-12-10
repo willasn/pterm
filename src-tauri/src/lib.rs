@@ -245,6 +245,9 @@ pub fn run() {
             features::import_export::commands::connection_export,
             features::import_export::commands::connection_import,
             features::import_export::commands::import_export_defaults,
+            // 完整备份：连接 + 凭据（加密）+ 片段 + 设置
+            features::import_export::commands::backup_export,
+            features::import_export::commands::backup_import,
             // 远程桌面（可开关）
             features::rdp::commands::rdp_client_available,
             features::rdp::commands::rdp_saved_password,

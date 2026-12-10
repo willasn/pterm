@@ -1,15 +1,15 @@
-//! 连接配置导入导出（FEATURES.md §3）。
+//! 配置导入导出（FEATURES.md §3）。
 //!
-//! 导出为带标识的 JSON，**永不携带凭据**：密码 / passphrase 只存在于加密保险库，
-//! 既不在 SQLite 也不在导出文件里；导出结构里根本没有这些字段。
+//! 提供两条路径：
 //!
-//! 导入支持两种来源：
-//! - pterm 自身导出的 JSON（按 `format` 字段识别）；
-//! - OpenSSH 客户端配置 `~/.ssh/config`（解析 Host / HostName / Port / User /
-//!   IdentityFile / ProxyJump，含通配符的块会跳过）。
-//!
-//! 导入一律**新建**连接：重新分配 id、重置时间戳、清空凭据标记，绝不覆盖已有连接；
-//! 与已有连接（按 `名称+主机+端口+用户名`）重复的条目计入 `skipped`。
+//! - **连接导出 / 导入**：导出为带标识的 JSON，**永不携带凭据**——密码 / passphrase
+//!   只存在于加密保险库，既不在 SQLite 也不在导出文件里；导入支持 pterm 导出文件与
+//!   OpenSSH 的 `~/.ssh/config`（解析 Host / HostName / Port / User / IdentityFile /
+//!   ProxyJump，含通配符的块会跳过），一律新建连接、重新分配 id，与已有连接
+//!   （按 `名称+主机+端口+用户名`）重复的条目计入 `skipped`，不覆盖已有配置。
+//! - **完整备份**：连接（保留原始 id，凭据按 id 对齐保险库键名）+ 保险库密文 +
+//!   命令片段 + 全部应用设置。凭据以 `secrets.json` 密文原样嵌入，文件本身不含明文；
+//!   导入为覆盖恢复，导入前自动把本机当前数据另存一份。
 //!
 //! 本模块没有运行期状态，因此 [`ImportExportModule`] 只在初始化时打一条日志，
 //! 真正的文件读写发生在命令层（见 `commands.rs`）。
@@ -17,10 +17,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+use crate::config::app_config::AppConfig;
 use crate::config::feature_flags::{module_id, FeatureFlags, PluggableModule};
-use crate::config::store::{JumpRecord, Store, StoredConnection};
+use crate::config::store::{JumpRecord, SnippetRecord, Store, StoredConnection};
 use crate::error::{AppError, AppResult};
 use crate::modules::ModuleContext;
 
@@ -29,6 +32,10 @@ pub mod commands;
 /// 导出文件的标识与版本，用于导入时校验来源。
 const FORMAT_TAG: &str = "pterm-connections";
 const FORMAT_VERSION: u32 = 1;
+
+/// 完整备份文件的标识与版本。
+pub const BACKUP_TAG: &str = "pterm-backup";
+pub const BACKUP_VERSION: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // 数据模型
@@ -119,6 +126,54 @@ pub struct ImportExportDefaults {
 }
 
 // ---------------------------------------------------------------------------
+// 完整备份
+// ---------------------------------------------------------------------------
+
+/// 完整备份文件的根结构。
+///
+/// 连接与片段保留原始 id / 时间戳：凭据在保险库里按 `conn:{id}:*` /
+/// `ai:model:{id}:*` 索引，重排 id 会让密文与条目错位。凭据本身以
+/// `secrets.json` 密文原样（base64）嵌入，导入后需输入备份时的主密码解锁。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupFile {
+    pub format: String,
+    pub version: u32,
+    pub app_version: String,
+    pub exported_at: String,
+    #[serde(default)]
+    pub connections: Vec<StoredConnection>,
+    #[serde(default)]
+    pub snippets: Vec<SnippetRecord>,
+    #[serde(default)]
+    pub settings: Option<AppConfig>,
+    /// `secrets.json` 原文的 base64。`None` 表示本机未设置主密码，备份不含凭据。
+    #[serde(default)]
+    pub secrets: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupReport {
+    pub path: String,
+    pub connections: usize,
+    pub snippets: usize,
+    pub has_secrets: bool,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupImportReport {
+    pub path: String,
+    /// 覆盖前自动写出的本机数据备份路径
+    pub safety_path: Option<String>,
+    pub connections: usize,
+    pub snippets: usize,
+    pub settings_restored: bool,
+    /// imported_unlocked | imported_locked | unchanged | absent
+    pub secrets: String,
+    pub warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
 // 导出
 // ---------------------------------------------------------------------------
 
@@ -164,6 +219,86 @@ pub fn write_export(path: &Path, file: &ExportFile) -> AppResult<usize> {
     let text = serde_json::to_string_pretty(file)?;
     std::fs::write(path, &text)?;
     Ok(text.len())
+}
+
+// ---------------------------------------------------------------------------
+// 完整备份：组装、写出与解析
+// ---------------------------------------------------------------------------
+
+/// 组装完整备份。凭据以保险库密文原样嵌入。
+pub fn build_backup(
+    connections: Vec<StoredConnection>,
+    snippets: Vec<SnippetRecord>,
+    settings: AppConfig,
+    secrets: Option<&[u8]>,
+    app_version: &str,
+) -> BackupFile {
+    BackupFile {
+        format: BACKUP_TAG.to_string(),
+        version: BACKUP_VERSION,
+        app_version: app_version.to_string(),
+        exported_at: chrono::Local::now().to_rfc3339(),
+        connections,
+        snippets,
+        settings: Some(settings),
+        secrets: secrets.map(encode_secrets),
+    }
+}
+
+/// 写出完整备份文件，返回字节数。
+pub fn write_backup(path: &Path, file: &BackupFile) -> AppResult<usize> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let text = serde_json::to_string_pretty(file)?;
+    std::fs::write(path, &text)?;
+    Ok(text.len())
+}
+
+/// 解析完整备份。标识不符直接报错，版本高于当前支持范围时给出告警后继续解析。
+pub fn parse_backup(text: &str) -> AppResult<(BackupFile, Vec<String>)> {
+    let file: BackupFile = serde_json::from_str(text)
+        .map_err(|e| AppError::Config(format!("备份文件格式不正确：{e}")))?;
+    if file.format != BACKUP_TAG {
+        return Err(AppError::Config(format!(
+            "不是 pterm 完整备份文件（标识为「{}」）",
+            file.format
+        )));
+    }
+    let mut warnings = Vec::new();
+    if file.version > BACKUP_VERSION {
+        warnings.push(format!(
+            "备份版本 {} 高于当前支持的 {BACKUP_VERSION}，未知字段已忽略。",
+            file.version
+        ));
+    }
+    Ok((file, warnings))
+}
+
+pub fn encode_secrets(bytes: &[u8]) -> String {
+    B64.encode(bytes)
+}
+
+pub fn decode_secrets(encoded: &str) -> AppResult<Vec<u8>> {
+    B64.decode(encoded.trim())
+        .map_err(|e| AppError::Config(format!("备份中的凭据无法解码：{e}")))
+}
+
+/// 覆盖导入前自动备份的落地路径：与原文件同目录，文件名追加时间戳。
+pub fn safety_backup_path(target: &Path) -> PathBuf {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pterm");
+    let name = format!("{stem}.before-import-{stamp}.json");
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,7 +503,7 @@ impl PluggableModule for ImportExportModule {
 
     fn init(&self, _ctx: &ModuleContext) -> AppResult<()> {
         log::info!(
-            "连接导入导出已启用：默认 ssh config 位置 {}",
+            "配置导入导出已启用：默认 ssh config 位置 {}",
             ssh_config_path().display()
         );
         Ok(())
@@ -610,6 +745,81 @@ mod tests {
         assert!(!json.contains("existing-id"));
         assert_eq!(file.connections.len(), 1);
         assert_eq!(file.connections[0].host, "10.0.0.1");
+    }
+
+    fn snippet(id: &str) -> SnippetRecord {
+        SnippetRecord {
+            id: id.into(),
+            name: "部署".into(),
+            description: "desc".into(),
+            content: "git pull".into(),
+            variables: vec!["host".into()],
+            group_name: Some("ops".into()),
+            updated_at: "t0".into(),
+        }
+    }
+
+    /// 完整备份必须保留原始 id（凭据以 id 为保险库键名）并带上设置与密文凭据。
+    #[test]
+    fn backup_roundtrip_keeps_ids_settings_and_secrets() {
+        let conn = stored("生产", "10.0.0.1");
+        let file = build_backup(
+            vec![conn.clone()],
+            vec![snippet("s1")],
+            AppConfig::with_defaults(),
+            Some(b"{\"v\":1}"),
+            "0.4.0",
+        );
+        let text = serde_json::to_string(&file).unwrap();
+        let (parsed, warnings) = parse_backup(&text).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(parsed.format, BACKUP_TAG);
+        assert_eq!(
+            parsed.connections[0].id, conn.id,
+            "id 必须保留，凭据靠它对齐"
+        );
+        assert_eq!(parsed.snippets[0].id, "s1");
+        assert!(parsed.settings.is_some());
+        let secrets = decode_secrets(parsed.secrets.as_deref().unwrap()).unwrap();
+        assert_eq!(secrets, b"{\"v\":1}");
+    }
+
+    #[test]
+    fn parse_backup_rejects_other_formats() {
+        let text =
+            r#"{"format":"pterm-connections","version":1,"app_version":"0.4.0","exported_at":"t"}"#;
+        let err = parse_backup(text).unwrap_err();
+        assert!(err.to_string().contains("不是 pterm 完整备份"));
+    }
+
+    /// 覆盖恢复必须整体替换数据：旧行被删除，而不是与备份合并。
+    #[test]
+    fn replace_methods_swap_all_rows() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_connection(&stored("旧", "1.1.1.1")).unwrap();
+        store.upsert_snippet(&snippet("old")).unwrap();
+
+        store
+            .replace_connections(&[stored("新", "2.2.2.2")])
+            .unwrap();
+        store.replace_snippets(&[snippet("new")]).unwrap();
+
+        let connections = store.list_connections().unwrap();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].name, "新");
+        let snippets = store.list_snippets().unwrap();
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].id, "new");
+    }
+
+    #[test]
+    fn safety_backup_path_sits_next_to_source_with_timestamp() {
+        let target = std::path::Path::new("/tmp/pterm-backup.json");
+        let path = safety_backup_path(target);
+        assert_eq!(path.parent(), target.parent());
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("pterm-backup.before-import-"), "{name}");
+        assert!(name.ends_with(".json"));
     }
 
     /// 备注属于非敏感配置字段，导出后必须保留，重新导入时也要原样带回。

@@ -1274,7 +1274,7 @@ function AboutCategory() {
       </Section>
       <Section
         title="配置导入导出"
-        desc="导入 pterm 导出文件或 OpenSSH 配置；导出仅含主机、端口、用户名等非敏感字段，不含密码。"
+        desc="支持完整备份（连接、加密凭据、命令片段与全部设置）的导出与覆盖恢复，也可单独导入 / 导出连接或 OpenSSH 配置。"
       >
         {ie.enabled ? (
           <Btn kind="primary" onClick={openImportExport}>

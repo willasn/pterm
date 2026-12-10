@@ -331,53 +331,22 @@ impl Store {
     }
 
     pub fn upsert_connection(&self, c: &StoredConnection) -> AppResult<()> {
-        let jump_json = match &c.jump {
-            Some(j) => Some(serde_json::to_string(j).map_err(|e| AppError::Other(e.to_string()))?),
-            None => None,
-        };
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO connections
-                (id, name, host, port, username, protocol, domain, auth_kind, key_path, group_name,
-                 note, has_password, has_passphrase, jump_json, color, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                host = excluded.host,
-                port = excluded.port,
-                username = excluded.username,
-                protocol = excluded.protocol,
-                domain = excluded.domain,
-                auth_kind = excluded.auth_kind,
-                key_path = excluded.key_path,
-                group_name = excluded.group_name,
-                note = excluded.note,
-                has_password = excluded.has_password,
-                has_passphrase = excluded.has_passphrase,
-                jump_json = excluded.jump_json,
-                color = excluded.color,
-                updated_at = excluded.updated_at",
-            params![
-                c.id,
-                c.name,
-                c.host,
-                c.port as i64,
-                c.username,
-                c.protocol,
-                c.domain,
-                c.auth_kind,
-                c.key_path,
-                c.group_name,
-                c.note,
-                c.has_password as i64,
-                c.has_passphrase as i64,
-                jump_json,
-                c.color,
-                c.created_at,
-                c.updated_at,
-            ],
-        )
-        .map_err(|e| AppError::Db(e.to_string()))?;
+        write_connection(&conn, c)
+    }
+
+    /// 用给定列表整体替换连接表（完整备份恢复）。单事务执行，失败时回滚。
+    pub fn replace_connections(&self, list: &[StoredConnection]) -> AppResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        tx.execute("DELETE FROM connections", [])
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        for c in list {
+            write_connection(&tx, c)?;
+        }
+        tx.commit().map_err(|e| AppError::Db(e.to_string()))?;
         Ok(())
     }
 
@@ -512,29 +481,22 @@ impl Store {
     }
 
     pub fn upsert_snippet(&self, s: &SnippetRecord) -> AppResult<()> {
-        let vars = serde_json::to_string(&s.variables).map_err(|e| AppError::Other(e.to_string()))?;
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO snippets (id, name, description, content, variables, group_name, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                description = excluded.description,
-                content = excluded.content,
-                variables = excluded.variables,
-                group_name = excluded.group_name,
-                updated_at = excluded.updated_at",
-            params![
-                s.id,
-                s.name,
-                s.description,
-                s.content,
-                vars,
-                s.group_name,
-                s.updated_at
-            ],
-        )
-        .map_err(|e| AppError::Db(e.to_string()))?;
+        write_snippet(&conn, s)
+    }
+
+    /// 用给定列表整体替换命令片段表（完整备份恢复）。单事务执行，失败时回滚。
+    pub fn replace_snippets(&self, list: &[SnippetRecord]) -> AppResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        tx.execute("DELETE FROM snippets", [])
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        for s in list {
+            write_snippet(&tx, s)?;
+        }
+        tx.commit().map_err(|e| AppError::Db(e.to_string()))?;
         Ok(())
     }
 
@@ -595,6 +557,85 @@ impl Store {
         .map_err(|e| AppError::Db(e.to_string()))?;
         Ok(())
     }
+}
+
+/// 写入一条连接（INSERT ... ON CONFLICT）。由 [`Store::upsert_connection`] 与
+/// [`Store::replace_connections`] 共用，后者在事务里批量写入。
+fn write_connection(conn: &Connection, c: &StoredConnection) -> AppResult<()> {
+    let jump_json = match &c.jump {
+        Some(j) => Some(serde_json::to_string(j).map_err(|e| AppError::Other(e.to_string()))?),
+        None => None,
+    };
+    conn.execute(
+        "INSERT INTO connections
+            (id, name, host, port, username, protocol, domain, auth_kind, key_path, group_name,
+             note, has_password, has_passphrase, jump_json, color, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            host = excluded.host,
+            port = excluded.port,
+            username = excluded.username,
+            protocol = excluded.protocol,
+            domain = excluded.domain,
+            auth_kind = excluded.auth_kind,
+            key_path = excluded.key_path,
+            group_name = excluded.group_name,
+            note = excluded.note,
+            has_password = excluded.has_password,
+            has_passphrase = excluded.has_passphrase,
+            jump_json = excluded.jump_json,
+            color = excluded.color,
+            updated_at = excluded.updated_at",
+        params![
+            c.id,
+            c.name,
+            c.host,
+            c.port as i64,
+            c.username,
+            c.protocol,
+            c.domain,
+            c.auth_kind,
+            c.key_path,
+            c.group_name,
+            c.note,
+            c.has_password as i64,
+            c.has_passphrase as i64,
+            jump_json,
+            c.color,
+            c.created_at,
+            c.updated_at,
+        ],
+    )
+    .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(())
+}
+
+/// 写入一条命令片段。由 [`Store::upsert_snippet`] 与 [`Store::replace_snippets`] 共用。
+fn write_snippet(conn: &Connection, s: &SnippetRecord) -> AppResult<()> {
+    let vars = serde_json::to_string(&s.variables).map_err(|e| AppError::Other(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO snippets (id, name, description, content, variables, group_name, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            content = excluded.content,
+            variables = excluded.variables,
+            group_name = excluded.group_name,
+            updated_at = excluded.updated_at",
+        params![
+            s.id,
+            s.name,
+            s.description,
+            s.content,
+            vars,
+            s.group_name,
+            s.updated_at
+        ],
+    )
+    .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(())
 }
 
 /// 给已存在的 `connections` 表补齐新增列。

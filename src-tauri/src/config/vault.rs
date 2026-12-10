@@ -365,6 +365,46 @@ impl Vault {
         self.pending = None;
     }
 
+    /// 用外部字节无条件覆盖本地保险库（完整备份恢复）。
+    ///
+    /// 与 [`Self::import_bytes`] 不同，这里不做冲突决策：用户已确认覆盖。
+    /// 若本机已知密钥能解开备份（同一份保险库，盐值与主密码都一致），沿用并保持
+    /// 解锁；否则原样落盘后加锁，之后需输入备份时的主密码。加锁前删除本地自动
+    /// 解锁令牌，避免旧密钥继续解新文件。内容完全一致时保持原状态、不重复改写。
+    /// 返回是否实际改写了文件。
+    fn overwrite(&mut self, bytes: &[u8]) -> AppResult<bool> {
+        let file = parse_file_bytes(bytes)?
+            .ok_or_else(|| AppError::Vault("备份中的保险库内容为空".into()))?;
+        if self.path.exists() && std::fs::read(&self.path)? == bytes {
+            log::info!("备份中的保险库与本机一致，保持当前解锁状态");
+            return Ok(false);
+        }
+        // 本机已知密钥能解开备份（同一份保险库，盐值与主密码一致）：沿用该密钥并
+        // 保持解锁，避免同一台机器恢复自己的备份时还要重新输入主密码。
+        if let Some(key) = self.known_key() {
+            if open(&key, &file.verifier).ok().as_deref() == Some(VERIFIER_PLAIN) {
+                let entries: BTreeMap<String, String> =
+                    serde_json::from_slice(&open(&key, &file.payload)?).map_err(json_err)?;
+                self.write_bytes(bytes, file, key, entries)?;
+                self.pending = None;
+                log::info!("已用备份覆盖本地保险库（主密码一致，保持解锁）");
+                return Ok(true);
+            }
+        }
+        // 主密码不同或本机没有可用密钥：落盘后加锁，等待输入备份时的主密码
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.path, bytes)?;
+        restrict_permissions(&self.path);
+        self.file = Some(file);
+        self.lock();
+        self.pending = None;
+        token_clear(&self.path);
+        log::info!("已用备份覆盖本地保险库，需输入备份时的主密码解锁");
+        Ok(true)
+    }
+
     /// 是否有待用户决策的主密码冲突。
     fn pending_conflict(&self) -> bool {
         self.pending.is_some()
@@ -471,6 +511,12 @@ pub fn export_bytes() -> AppResult<Option<Vec<u8>>> {
 
 pub fn import_bytes(bytes: &[u8]) -> AppResult<ImportOutcome> {
     with(|v| v.import_bytes(bytes))
+}
+
+/// 用完整备份中的保险库无条件覆盖本机（覆盖恢复）。之后需输入备份时的主密码解锁。
+/// 返回是否实际改写了文件（内容一致时为 false）。
+pub fn overwrite(bytes: &[u8]) -> AppResult<bool> {
+    with(|v| v.overwrite(bytes))
 }
 
 /// 是否存在待用户决策的主密码冲突。
@@ -762,6 +808,57 @@ mod tests {
         local.adopt_pending("remote-pw").unwrap();
         assert!(!local.status().conflict);
         assert_eq!(local.get("k").unwrap().as_deref(), Some("remote-value"));
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    /// 完整备份恢复：overwrite 无条件替换本机密文并重新加锁，之后用备份时的主密码解锁；
+    /// 内容一致时不改写、保持当前解锁状态。
+    #[test]
+    fn overwrite_replaces_and_locks() {
+        let src = temp_path("overwrite-src");
+        let dst = temp_path("overwrite-dst");
+        let mut remote = Vault::load(src.clone()).unwrap();
+        remote.setup("src-pw").unwrap();
+        remote.set("k", "v").unwrap();
+        let bytes = remote.export_bytes().unwrap().unwrap();
+
+        let mut local = Vault::load(dst.clone()).unwrap();
+        local.setup("dst-pw").unwrap();
+        assert!(local.overwrite(&bytes).unwrap(), "应实际覆盖");
+        assert!(local.status().configured && !local.status().unlocked);
+
+        local.unlock("src-pw").unwrap();
+        assert_eq!(local.get("k").unwrap().as_deref(), Some("v"));
+        assert!(!local.overwrite(&bytes).unwrap(), "内容一致时不应重复改写");
+        assert!(local.status().unlocked, "一致时应保持解锁");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    /// 同一份保险库（同盐值）的备份覆盖后应保持解锁，避免本机恢复自己的备份还要求重新输入。
+    #[test]
+    fn overwrite_with_same_password_keeps_unlocked() {
+        let src = temp_path("overwrite-same-src");
+        let dst = temp_path("overwrite-same-dst");
+        let mut remote = Vault::load(src.clone()).unwrap();
+        remote.setup("same-pw").unwrap();
+        remote.set("k", "v1").unwrap();
+        let bytes = remote.export_bytes().unwrap().unwrap();
+
+        // 用同一份密文作为本机保险库（同盐值），解锁后改动条目再恢复
+        std::fs::write(&dst, &bytes).unwrap();
+        let mut local = Vault::load(dst.clone()).unwrap();
+        local.unlock("same-pw").unwrap();
+        local.set("k2", "v2").unwrap();
+        assert_eq!(local.get("k2").unwrap().as_deref(), Some("v2"));
+
+        assert!(local.overwrite(&bytes).unwrap());
+        assert!(local.status().configured && local.status().unlocked);
+        assert_eq!(local.get("k").unwrap().as_deref(), Some("v1"));
+        assert_eq!(local.get("k2").unwrap(), None, "覆盖后应回到备份中的条目");
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dst);

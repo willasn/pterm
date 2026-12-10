@@ -163,6 +163,9 @@ export const ipc = {
   connectionExport: (path: string, ids: string[]) => call("connection_export", { path, ids }),
   connectionImport: (path: string, format: string) => call("connection_import", { path, format }),
   importExportDefaults: () => call("import_export_defaults"),
+  // 完整备份：连接 + 凭据（加密保险库）+ 命令片段 + 全部设置
+  backupExport: (path: string) => call("backup_export", { path }),
+  backupImport: (path: string) => call("backup_import", { path }),
 
   // ---------- 远程桌面（可开关） ----------
   rdpClientAvailable: () => call("rdp_client_available"),
