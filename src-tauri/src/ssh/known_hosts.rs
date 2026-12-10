@@ -310,7 +310,7 @@ pub fn verify_session_strict(
 ) -> AppResult<()> {
     match verify_session(sess, host, port, policy) {
         Ok(_) => Ok(()),
-        Err(AppError::HostKey(Box::new(info))) => {
+        Err(AppError::HostKey(info)) => {
             let reason = match &info.status {
                 HostKeyStatus::Mismatch { .. } => {
                     "主机密钥已变更，存在中间人风险；请在终端中连接该主机并确认后再试"
