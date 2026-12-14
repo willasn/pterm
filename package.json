@@ -12,6 +12,7 @@
     "lint": "tsc --noEmit --noFallthroughCasesInSwitch",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "version": "node scripts/sync-version.mjs",
+    "clean:rust": "node scripts/clean-rust.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
