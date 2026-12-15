@@ -27,6 +27,8 @@ export interface SyncOutcome {
   message?: string;
   /** 需要用户决策的冲突文件名（如 connections.json / snippets.json）。 */
   conflicts?: string[];
+  /** 与仓库同名但内容不同的 SSH 私钥文件名，需逐个确认是否覆盖本机。 */
+  ssh_key_conflicts?: string[];
 }
 
 /** 冲突处理方式。 */

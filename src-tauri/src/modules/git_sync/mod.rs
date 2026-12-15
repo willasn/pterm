@@ -44,6 +44,27 @@ const FILE_CONFIG: &str = "config.yaml";
 const FILE_CONNECTIONS: &str = "connections.json";
 const FILE_SNIPPETS: &str = "snippets.json";
 const FILE_SECRETS: &str = "secrets.json";
+/// 连接引用的 SSH 私钥（整包用主密码派生密钥加密）。
+const FILE_SSH_KEYS: &str = "ssh_keys.json";
+
+/// 仓库内 `ssh_keys.json` 的封装：`sealed` 是 [`vault::seal_bytes`] 产出的密文。
+#[derive(Debug, Serialize, Deserialize)]
+struct SshKeyBundle {
+    version: u32,
+    sealed: String,
+}
+
+/// 加密前的单条私钥。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SshKeyEntry {
+    /// 文件名，写回 `~/.ssh` 时用它
+    name: String,
+    /// 私钥原文
+    private_key: String,
+    /// 公钥原文（非敏感，可选）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_key: Option<String>,
+}
 
 /// 同步导入后配置发生变化时广播，前端据此重新拉取配置。
 pub const EVENT_CONFIG_UPDATED: &str = "git:config-updated";
@@ -168,6 +189,8 @@ pub struct SyncOutcomeView {
     pub pulled_fast_forward: bool,
     pub pushed: bool,
     pub conflicts: Vec<String>,
+    /// 与仓库同名但内容不同的 SSH 私钥文件名（等待用户逐个确认是否覆盖本机）
+    pub ssh_key_conflicts: Vec<String>,
     /// 从 payload 导入的条目数
     pub imported: usize,
     pub message: String,
@@ -186,6 +209,7 @@ impl SyncOutcomeView {
             pulled_fast_forward: false,
             pushed: false,
             conflicts: Vec::new(),
+            ssh_key_conflicts: Vec::new(),
             imported: 0,
             message: String::new(),
             used_fallback: false,
@@ -255,6 +279,8 @@ pub enum Op {
     Push,
     /// 只导出并提交（离线留痕，不触网）
     Commit,
+    /// 只把密钥密文推送到远端：导出 → 提交 → 推送（不拉取、不导入、不带其它 payload）
+    Secrets,
     /// 按用户对冲突的选择解决后导入并推送
     Resolve(ResolveDecisions),
 }
@@ -294,6 +320,7 @@ impl Op {
             Op::Pull => "pull",
             Op::Push => "push",
             Op::Commit => "commit",
+            Op::Secrets => "secrets",
             Op::Resolve(_) => "resolve",
         }
     }
@@ -305,7 +332,7 @@ impl Op {
 
     /// 是否提交本地变更
     fn commits(&self) -> bool {
-        matches!(self, Op::Sync | Op::Commit)
+        matches!(self, Op::Sync | Op::Commit | Op::Secrets)
     }
 
     /// 是否拉取远端
@@ -315,7 +342,7 @@ impl Op {
 
     /// 是否推送远端
     fn pushes(&self) -> bool {
-        matches!(self, Op::Sync | Op::Push | Op::Resolve(_))
+        matches!(self, Op::Sync | Op::Push | Op::Secrets | Op::Resolve(_))
     }
 
     /// 是否把 payload 反向导入本地
@@ -407,6 +434,26 @@ impl SyncContext {
             flags.sync.git_author_email.clone(),
         );
 
+        // 「同步密钥」与配置同步完全分开：只处理 ssh_keys.json，不碰其它 payload
+        if op == Op::Secrets {
+            if remotes.is_empty() {
+                return Err(AppError::Config(
+                    "未配置远程地址，无法同步密钥".into(),
+                ));
+            }
+            if vault::pending_conflict()? {
+                return Err(AppError::Config(
+                    "存在未解决的主密码冲突，请先在保险库中处理后再同步密钥".into(),
+                ));
+            }
+        }
+        // 所有会向远端写入的同步操作（完整同步 / 同步密钥 / 推送 / 解决冲突）前，
+        // 都先确认远端不是公开可读的仓库，必须私有仓库才允许同步
+        let writes_remote = matches!(op, Op::Sync | Op::Secrets | Op::Push | Op::Resolve(_));
+        if writes_remote && !remotes.is_empty() {
+            self.ensure_private(&remotes)?;
+        }
+
         let repository = repo::open_or_init(&dir)?;
         // git2 路径下远端必须显式登记，否则 fetch / push 找不到地址
         for remote in &remotes {
@@ -448,7 +495,7 @@ impl SyncContext {
                 self.auto_resolve_conflicts(&repository, scope, &mut view, &mut notes)?;
             }
             if op.imports() {
-                view.imported = self.read_payload(&dir, scope, include_secrets)?;
+                self.import_into(&dir, scope, include_secrets, &mut view)?;
             }
         }
 
@@ -456,13 +503,50 @@ impl SyncContext {
             self.write_payload(&dir, scope, include_secrets)?;
         }
 
+        // 「同步密钥」：先把远端整合进本地（否则本地落后时提交无法推送），再读取
+        // 仓库里的 ssh_keys.json 与本机连接引用的私钥合并，把本机缺的写回 ~/.ssh
+        // （同名冲突交给用户逐个确认），最后把合并结果写回 ssh_keys.json 提交推送。
+        if op == Op::Secrets {
+            let remote_name = primary.as_deref().unwrap_or("origin");
+            let target_branch = remotes
+                .first()
+                .and_then(|r| r.branch.clone())
+                .unwrap_or_else(|| branch.clone());
+            // 拉取并合并远端；有冲突一律以远端为准（本流程不导入配置，随后会覆盖 ssh_keys.json）
+            if !self.pull_remote(&repository, remote_name, &branch, &mut view)? {
+                self.auto_resolve_conflicts(&repository, scope, &mut view, &mut notes)?;
+            }
+            let remote_bundle = repo::read_remote_file(
+                &repository,
+                remote_name,
+                &target_branch,
+                FILE_SSH_KEYS,
+            )?;
+            self.sync_ssh_keys_merged(remote_bundle.as_deref(), &dir, &mut view)?;
+        }
+
         if op.commits() {
-            let count = repo::change_count(&repository)?;
-            view.change_count = count;
-            if count > 0 {
-                let message = self.commit_message(scope, count);
-                if let Some(oid) = repo::commit_all(&repository, &message, &author, &email)? {
+            if op == Op::Secrets {
+                // 只提交 ssh_keys.json，同步目录里其它改动留给常规同步
+                let message = format!("pterm sync (ssh-keys) @ {}", chrono::Local::now().format("%Y-%m-%d %H:%M"));
+                if let Some(oid) = repo::commit_paths(
+                    &repository,
+                    &[FILE_SSH_KEYS],
+                    &message,
+                    &author,
+                    &email,
+                )? {
                     view.commit = Some(oid.to_string());
+                    view.change_count = 1;
+                }
+            } else {
+                let count = repo::change_count(&repository)?;
+                view.change_count = count;
+                if count > 0 {
+                    let message = self.commit_message(scope, count);
+                    if let Some(oid) = repo::commit_all(&repository, &message, &author, &email)? {
+                        view.commit = Some(oid.to_string());
+                    }
                 }
             }
         }
@@ -497,7 +581,7 @@ impl SyncContext {
         }
 
         if op.imports() && !first_sync {
-            view.imported = self.read_payload(&dir, scope, include_secrets)?;
+            self.import_into(&dir, scope, include_secrets, &mut view)?;
         }
 
         if op.pushes() {
@@ -644,15 +728,68 @@ impl SyncContext {
             self.write_payload(dir, scope, include_secrets)?;
         }
 
+        if op == Op::Secrets {
+            let remote_name = primary.as_deref().unwrap_or("origin");
+            let target_branch = remotes
+                .first()
+                .and_then(|r| r.branch.clone())
+                .unwrap_or_else(|| branch.clone());
+            // 先把远端整合进本地，避免本地落后时推送被拒绝
+            let pulled = fallback::run_output(
+                dir,
+                &["pull", "--no-rebase", remote_name, &branch],
+                NETWORK_TIMEOUT,
+            )?;
+            if !pulled.success {
+                // 冲突按远端为准解决（本流程不导入配置，随后会覆盖 ssh_keys.json）
+                let conflicts = cli_conflicts(dir)?;
+                for path in &conflicts {
+                    fallback::run(dir, &["checkout", "--theirs", "--", path], LOCAL_TIMEOUT)?;
+                }
+                if !conflicts.is_empty() {
+                    fallback::run(dir, &["add", "-A"], LOCAL_TIMEOUT)?;
+                    let mut args = identity.clone();
+                    args.extend(["commit".to_string(), "--no-edit".to_string()]);
+                    fallback::run(dir, &as_args(&args), LOCAL_TIMEOUT)?;
+                }
+            }
+            let spec = format!("refs/remotes/{remote_name}/{target_branch}:{FILE_SSH_KEYS}");
+            let shown = fallback::run_output(dir, &["show", &spec], LOCAL_TIMEOUT)?;
+            let remote_bundle = if shown.success {
+                Some(shown.stdout.into_bytes())
+            } else {
+                None
+            };
+            self.sync_ssh_keys_merged(remote_bundle.as_deref(), dir, &mut view)?;
+        }
+
         if op.commits() {
-            let status = fallback::run(dir, &["status", "--porcelain"], LOCAL_TIMEOUT)?;
-            let count = status.lines().filter(|l| !l.trim().is_empty()).count();
+            let mut args = identity.clone();
+            if op == Op::Secrets {
+                // 只暂存 ssh_keys.json（含删除），其它改动不随本次提交
+                args.extend([
+                    "add".to_string(),
+                    "-A".to_string(),
+                    "--".to_string(),
+                    FILE_SSH_KEYS.to_string(),
+                ]);
+            } else {
+                args.extend(["add".to_string(), "-A".to_string()]);
+            }
+            fallback::run(dir, &as_args(&args), LOCAL_TIMEOUT)?;
+            // 以「已暂存条目数」判断是否有变化，避免无改动时 commit 报错
+            let staged = fallback::run(dir, &["diff", "--cached", "--name-only"], LOCAL_TIMEOUT)?;
+            let count = staged.lines().filter(|l| !l.trim().is_empty()).count();
             view.change_count = count;
             if count > 0 {
-                let message = self.commit_message(scope, count);
-                let mut args = identity.clone();
-                args.extend(["add".to_string(), "-A".to_string()]);
-                fallback::run(dir, &as_args(&args), LOCAL_TIMEOUT)?;
+                let message = if op == Op::Secrets {
+                    format!(
+                        "pterm sync (ssh-keys) @ {}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M")
+                    )
+                } else {
+                    self.commit_message(scope, count)
+                };
                 let mut args = identity.clone();
                 args.extend(["commit".to_string(), "-m".to_string(), message]);
                 fallback::run(dir, &as_args(&args), LOCAL_TIMEOUT)?;
@@ -719,7 +856,7 @@ impl SyncContext {
         }
 
         if op.imports() {
-            view.imported = self.read_payload(dir, scope, include_secrets)?;
+            self.import_into(dir, scope, include_secrets, &mut view)?;
         }
 
         if op.pushes() {
@@ -956,6 +1093,27 @@ impl SyncContext {
             .collect()
     }
 
+    /// 确认远端是私有仓库（不是「匿名可读」的公开仓库），所有同步操作前都要先过这一关。
+    ///
+    /// 判断方式：HTTP(S) 地址先用**不带任何凭据**的连接探测一次，能读到引用说明
+    /// 任何人都能克隆 → 直接拒绝；随后再用已保存的凭据连一次，确认仓库确实存在、
+    /// 凭据有效（否则可能是地址写错，不能当成私库放行）。SSH 地址本身就必须先
+    /// 用私钥认证才能访问，不存在「匿名可读」，因此只做凭据有效性确认。
+    fn ensure_private(&self, remotes: &[GitRemoteConfig]) -> AppResult<()> {
+        let credentials = self.credentials();
+        for remote in remotes {
+            if auth::is_http(&remote.url) && repo::probe_anonymous(&remote.url).is_ok() {
+                return Err(AppError::Git(format!(
+                    "远程仓库 {} 无需登录即可读取，属于公开仓库；只有私有仓库才允许用于 Git 同步。\
+                     请把仓库改为私有后重试",
+                    remote.url
+                )));
+            }
+            repo::probe_remote(&remote.url, credentials.clone())?;
+        }
+        Ok(())
+    }
+
     /// 按模板生成提交信息。支持 `{date} {time} {host} {count} {scope}`。
     fn commit_message(&self, scope: SyncScope, count: usize) -> String {
         let flags = self.flags();
@@ -1033,6 +1191,71 @@ impl SyncContext {
         Ok(())
     }
 
+    /// 把合并后的私钥列表用主密码派生密钥加密后写入仓库 `ssh_keys.json`。
+    fn write_ssh_key_bundle(&self, dir: &Path, entries: &[SshKeyEntry]) -> AppResult<()> {
+        let plain = serde_json::to_vec(entries)?;
+        let sealed = vault::seal_bytes(&plain)?;
+        let sealed = String::from_utf8(sealed)
+            .map_err(|e| AppError::Vault(format!("加密 SSH 私钥失败：{e}")))?;
+        let bundle = SshKeyBundle { version: 1, sealed };
+        write_json(&dir.join(FILE_SSH_KEYS), &bundle)?;
+        log::info!("已加密写入 {} 个 SSH 私钥到 {}", entries.len(), FILE_SSH_KEYS);
+        Ok(())
+    }
+
+    /// 收集已保存连接与跳板机引用的私钥文件内容。文件缺失时跳过并告警。
+    fn collect_ssh_keys(&self) -> AppResult<Vec<SshKeyEntry>> {
+        let mut out: Vec<SshKeyEntry> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for conn in self.store.list_connections()? {
+            let mut paths: Vec<String> = Vec::new();
+            if let Some(path) = conn.key_path.as_deref() {
+                paths.push(path.to_string());
+            }
+            if let Some(jump) = conn.jump.as_ref() {
+                if let Some(path) = jump.key_path.as_deref() {
+                    paths.push(path.to_string());
+                }
+            }
+            for raw in paths {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let path = expand_tilde(raw);
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                if !is_safe_key_name(&name) {
+                    log::warn!("跳过文件名不合法的 SSH 私钥：{}", path.display());
+                    continue;
+                }
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    log::warn!("SSH 私钥不存在或不可读，跳过同步：{}", path.display());
+                    continue;
+                };
+                let private_key = String::from_utf8_lossy(&bytes).into_owned();
+                let pub_path = PathBuf::from(format!("{}.pub", path.to_string_lossy()));
+                let public_key = std::fs::read_to_string(pub_path)
+                    .ok()
+                    .filter(|text| !text.trim().is_empty());
+                out.push(SshKeyEntry {
+                    name,
+                    private_key,
+                    public_key,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     fn export_snippets(&self, dir: &Path) -> AppResult<()> {
         let list = self.store.list_snippets()?;
         write_json(&dir.join(FILE_SNIPPETS), &list)
@@ -1040,7 +1263,12 @@ impl SyncContext {
 
     // -- payload 导入 -----------------------------------------------------
 
-    fn read_payload(&self, dir: &Path, scope: SyncScope, include_secrets: bool) -> AppResult<usize> {
+    fn read_payload(
+        &self,
+        dir: &Path,
+        scope: SyncScope,
+        include_secrets: bool,
+    ) -> AppResult<usize> {
         let mut imported = 0;
         if matches!(scope, SyncScope::Config | SyncScope::All) {
             imported += self.import_config(dir)?;
@@ -1055,6 +1283,18 @@ impl SyncContext {
             imported += self.import_snippets(dir)?;
         }
         Ok(imported)
+    }
+
+    /// 导入 payload 并把条目数写进同步结果视图。
+    fn import_into(
+        &self,
+        dir: &Path,
+        scope: SyncScope,
+        include_secrets: bool,
+        view: &mut SyncOutcomeView,
+    ) -> AppResult<()> {
+        view.imported = self.read_payload(dir, scope, include_secrets)?;
+        Ok(())
     }
 
     fn import_config(&self, dir: &Path) -> AppResult<usize> {
@@ -1113,6 +1353,148 @@ impl SyncContext {
             ImportOutcome::Unchanged => {}
         }
         Ok(())
+    }
+
+    /// 「同步密钥」核心：合并远端与本机的私钥，把本机缺的写回 `~/.ssh`
+    /// （同名冲突交给用户逐个确认），并生成合并后的 `ssh_keys.json` 供提交推送。
+    fn sync_ssh_keys_merged(
+        &self,
+        remote_bundle: Option<&[u8]>,
+        dir: &Path,
+        view: &mut SyncOutcomeView,
+    ) -> AppResult<()> {
+        let remote_entries = match remote_bundle {
+            Some(bytes) => self.decode_ssh_key_bundle(bytes)?,
+            None => Vec::new(),
+        };
+        let local_entries = self.collect_ssh_keys()?;
+        let merged = merge_ssh_keys(remote_entries, local_entries);
+        if merged.is_empty() {
+            return Err(AppError::Config(
+                "本机与仓库里都没有可同步的 SSH 私钥".into(),
+            ));
+        }
+        let (imported, conflicts) = self.install_ssh_keys(&merged)?;
+        view.imported += imported;
+        if !conflicts.is_empty() {
+            view.ssh_key_conflicts = conflicts;
+        }
+        self.write_ssh_key_bundle(dir, &merged)
+    }
+
+    /// 把私钥写回 `~/.ssh`：没有的补齐；同名且内容一致视为已同步；
+    /// 同名但内容不同不覆盖，返回冲突文件名交由用户逐个确认（见 [`Self::resolve_ssh_keys`]）。
+    fn install_ssh_keys(&self, entries: &[SshKeyEntry]) -> AppResult<(usize, Vec<String>)> {
+        let ssh_dir = dirs::home_dir()
+            .ok_or_else(|| AppError::Config("无法定位用户主目录".into()))?
+            .join(".ssh");
+        create_ssh_dir(&ssh_dir)?;
+        let mut imported = 0;
+        let mut conflicts: Vec<String> = Vec::new();
+        for entry in entries {
+            if !is_safe_key_name(&entry.name) {
+                log::warn!("跳过文件名不合法的 SSH 私钥：{}", entry.name);
+                continue;
+            }
+            let target = ssh_dir.join(&entry.name);
+            if target.exists() {
+                let existing = std::fs::read(&target).unwrap_or_default();
+                if existing != entry.private_key.as_bytes() {
+                    log::info!("SSH 私钥与本机同名但内容不同，等待用户确认：{}", target.display());
+                    conflicts.push(entry.name.clone());
+                }
+                continue;
+            }
+            write_ssh_key(&ssh_dir, entry)?;
+            imported += 1;
+        }
+        if imported > 0 {
+            log::info!("已把 {imported} 个 SSH 私钥写回 {}", ssh_dir.display());
+        }
+        self.retarget_key_paths();
+        Ok((imported, conflicts))
+    }
+
+    /// 解密 `ssh_keys.json` 字节；主密码不对或保险库未解锁时直接报错。
+    fn decode_ssh_key_bundle(&self, bytes: &[u8]) -> AppResult<Vec<SshKeyEntry>> {
+        let bundle: SshKeyBundle = serde_json::from_slice(bytes)
+            .map_err(|e| AppError::Vault(format!("解析同步的 SSH 私钥失败：{e}")))?;
+        let plain = vault::open_bytes(bundle.sealed.as_bytes())
+            .map_err(|e| AppError::Vault(format!("无法解开仓库里的 SSH 私钥：{e}")))?;
+        serde_json::from_slice(&plain)
+            .map_err(|e| AppError::Vault(format!("解析同步的 SSH 私钥失败：{e}")))
+    }
+
+    /// 读取并解密本地同步目录里的 `ssh_keys.json`（用于用户确认覆盖本机）。
+    fn read_ssh_key_entries(&self, dir: &Path) -> AppResult<Option<Vec<SshKeyEntry>>> {
+        let path = dir.join(FILE_SSH_KEYS);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path)?;
+        Ok(Some(self.decode_ssh_key_bundle(&bytes)?))
+    }
+
+    /// 用户逐个确认「覆盖本机」后，把仓库里的对应 SSH 私钥写回 `~/.ssh`（覆盖已有文件）。
+    /// 返回实际覆盖的文件数。
+    pub fn resolve_ssh_keys(&self, overwrite: &[String]) -> AppResult<usize> {
+        let _guard = self.git.lock();
+        let dir = self.repo_path();
+        let entries = self
+            .read_ssh_key_entries(&dir)?
+            .ok_or_else(|| AppError::Config("仓库里没有可用的 SSH 私钥".into()))?;
+        let ssh_dir = dirs::home_dir()
+            .ok_or_else(|| AppError::Config("无法定位用户主目录".into()))?
+            .join(".ssh");
+        create_ssh_dir(&ssh_dir)?;
+
+        let wanted: std::collections::HashSet<&str> = overwrite.iter().map(String::as_str).collect();
+        let mut written = 0;
+        for entry in entries {
+            if !wanted.contains(entry.name.as_str()) || !is_safe_key_name(&entry.name) {
+                continue;
+            }
+            write_ssh_key(&ssh_dir, &entry)?;
+            written += 1;
+        }
+        if written > 0 {
+            log::info!("已按用户选择覆盖 {written} 个 SSH 私钥");
+        }
+        self.retarget_key_paths();
+        Ok(written)
+    }
+
+    /// 连接（含跳板机）的 `key_path` 在本机不存在、但 `~/.ssh/<文件名>` 已存在时，
+    /// 把路径改到新位置，让另一台设备拉取密钥后能直接连上。
+    fn retarget_key_paths(&self) {
+        let Some(ssh_dir) = dirs::home_dir().map(|home| home.join(".ssh")) else {
+            return;
+        };
+        let Ok(list) = self.store.list_connections() else {
+            return;
+        };
+        for mut conn in list {
+            let mut changed = false;
+            if let Some(current) = conn.key_path.clone() {
+                if let Some(updated) = relocated_key_path(&current, &ssh_dir) {
+                    conn.key_path = Some(updated);
+                    changed = true;
+                }
+            }
+            if let Some(jump) = conn.jump.as_mut() {
+                if let Some(current) = jump.key_path.clone() {
+                    if let Some(updated) = relocated_key_path(&current, &ssh_dir) {
+                        jump.key_path = Some(updated);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Err(e) = self.store.upsert_connection(&conn) {
+                    log::warn!("更新连接 {} 的私钥路径失败：{e}", conn.name);
+                }
+            }
+        }
     }
 
     fn import_snippets(&self, dir: &Path) -> AppResult<usize> {
@@ -1203,6 +1585,72 @@ fn expand_tilde(input: &str) -> PathBuf {
         }
     }
     PathBuf::from(input)
+}
+
+/// 合并远端与本机的私钥：同名时本机覆盖远端，其余保留远端条目。
+fn merge_ssh_keys(remote: Vec<SshKeyEntry>, local: Vec<SshKeyEntry>) -> Vec<SshKeyEntry> {
+    let mut merged = remote;
+    for entry in local {
+        match merged.iter_mut().find(|item| item.name == entry.name) {
+            Some(slot) => *slot = entry,
+            None => merged.push(entry),
+        }
+    }
+    merged
+}
+
+/// 私钥文件名只允许普通文件名，避免从仓库写回时越出 `~/.ssh`。
+fn is_safe_key_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+/// 原路径在本机不存在、但 `~/.ssh/<文件名>` 已存在时，返回新路径 `~/.ssh/<文件名>`。
+fn relocated_key_path(current: &str, ssh_dir: &Path) -> Option<String> {
+    let current = current.trim();
+    if current.is_empty() || expand_tilde(current).exists() {
+        return None;
+    }
+    let name = Path::new(current).file_name()?.to_str()?;
+    if !is_safe_key_name(name) || !ssh_dir.join(name).is_file() {
+        return None;
+    }
+    Some(format!("~/.ssh/{name}"))
+}
+
+/// 写入单个私钥（含可选 `.pub`），覆盖已有文件。
+fn write_ssh_key(ssh_dir: &Path, entry: &SshKeyEntry) -> AppResult<()> {
+    let target = ssh_dir.join(&entry.name);
+    std::fs::write(&target, entry.private_key.as_bytes())?;
+    restrict_file(&target, 0o600);
+    if let Some(public_key) = entry.public_key.as_deref() {
+        let pub_target = PathBuf::from(format!("{}.pub", target.to_string_lossy()));
+        let _ = std::fs::write(&pub_target, public_key.as_bytes());
+        restrict_file(&pub_target, 0o644);
+    }
+    Ok(())
+}
+
+fn create_ssh_dir(dir: &Path) -> AppResult<()> {
+    std::fs::create_dir_all(dir)?;
+    restrict_file(dir, 0o700);
+    Ok(())
+}
+
+fn restrict_file(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {

@@ -215,6 +215,8 @@ pub fn run() {
             modules::git_sync::commands::git_sync_pull,
             modules::git_sync::commands::git_sync_push,
             modules::git_sync::commands::git_sync_commit,
+            modules::git_sync::commands::git_sync_secrets,
+            modules::git_sync::commands::git_sync_resolve_ssh_keys,
             modules::git_sync::commands::git_sync_diff,
             modules::git_sync::commands::git_sync_resolve,
             modules::git_sync::commands::git_sync_credentials,

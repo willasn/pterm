@@ -7,6 +7,7 @@ import {
   closePanel,
   resolveConflicts,
   startSync,
+  syncSecrets,
   useGitSync,
   type GitSyncState,
 } from "./store";
@@ -92,7 +93,7 @@ export function GitSyncModal() {
               >
                 <div className="git-actions">
                   <Btn kind="primary" disabled={state.busy} onClick={() => void resolveConflicts()}>
-                    {state.busy ? "处理中…" : "处理冲突"}
+                    {state.busyKind === "resolve" ? "处理中…" : "处理冲突"}
                   </Btn>
                 </div>
               </Section>
@@ -104,10 +105,24 @@ export function GitSyncModal() {
                 >
                   <div className="git-actions">
                     <Btn kind="primary" disabled={state.busy} onClick={() => void startSync()}>
-                      {state.busy ? "同步中…" : "同步"}
+                      {state.busyKind === "sync" ? "同步中…" : "同步"}
                     </Btn>
                   </div>
                   <Details state={state} />
+                  <Note>同步前会先确认远端仓库是私有仓库：公开仓库会被直接拒绝。</Note>
+                </Section>
+                <Section
+                  title="密钥"
+                  desc="只同步 SSH 私钥，和「同步」是两份独立的数据：先把已保存连接（含跳板机）引用的私钥用主密码加密后推到仓库，同时把仓库里本机缺的私钥写回 ~/.ssh。不改动设置、连接与命令片段。"
+                >
+                  <div className="git-actions">
+                    <Btn kind="primary" disabled={state.busy} onClick={() => void syncSecrets()}>
+                      {state.busyKind === "secrets" ? "同步中…" : "同步密钥"}
+                    </Btn>
+                  </div>
+                  <Note>
+                    同步前会先确认远端仓库是私有仓库：公开仓库会被直接拒绝。仓库里的私钥是主密码加密的密文，需要相同主密码才能解开；本机已有同名私钥且内容不同时，会逐个询问是否覆盖本机。私钥 passphrase 属于「同步」的数据，需另外点「同步」。
+                  </Note>
                 </Section>
                 {!remotes.length ? (
                   <Note>
@@ -119,7 +134,11 @@ export function GitSyncModal() {
           </div>
           <footer className="modal-foot">
             <span className="muted" id="git-hint">
-              {state.busy ? "同步中…" : ""}
+              {state.busyKind === "secrets"
+                ? "正在同步密钥…"
+                : state.busy
+                  ? "同步中…"
+                  : ""}
             </span>
             <span className="spacer" />
             <Btn onClick={closePanel}>{t("common.close", "关闭")}</Btn>

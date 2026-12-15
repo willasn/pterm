@@ -82,20 +82,43 @@ pub struct RemoteProbe {
 /// 用一个临时裸仓库承载匿名远端，因此既不读写用户的同步仓库，也不产生提交；
 /// 结束后连同临时目录一起清理。
 pub fn probe_remote(url: &str, credentials: Vec<auth::Credential>) -> AppResult<RemoteProbe> {
+    probe_with(url, Some(credentials))
+}
+
+/// 不带任何凭据地连接远端（等价 `git ls-remote` 且不提供账号）。
+///
+/// 能读到引用列表说明该地址**匿名可读**，通常意味着仓库是公开的。
+/// 仅对 HTTP(S) 地址有意义：SSH 地址无论仓库公开与否都要先用私钥认证。
+pub fn probe_anonymous(url: &str) -> AppResult<RemoteProbe> {
+    probe_with(url, None)
+}
+
+fn probe_with(
+    url: &str,
+    credentials: Option<Vec<auth::Credential>>,
+) -> AppResult<RemoteProbe> {
     let dir = std::env::temp_dir().join(format!("pterm-git-probe-{}", uuid::Uuid::new_v4()));
     let outcome = probe_at(&dir, url, credentials);
     let _ = std::fs::remove_dir_all(&dir);
     outcome
 }
 
-fn probe_at(dir: &Path, url: &str, credentials: Vec<auth::Credential>) -> AppResult<RemoteProbe> {
+fn probe_at(
+    dir: &Path,
+    url: &str,
+    credentials: Option<Vec<auth::Credential>>,
+) -> AppResult<RemoteProbe> {
     let repo = Repository::init_bare(dir)
         .map_err(|e| AppError::Git(format!("初始化探测仓库失败：{e}")))?;
     let mut remote = repo
         .remote_anonymous(url)
         .map_err(|e| AppError::Git(format!("解析远端地址失败：{e}")))?;
     let connection = remote
-        .connect_auth(git2::Direction::Fetch, Some(auth::callbacks(credentials)), None)
+        .connect_auth(
+            git2::Direction::Fetch,
+            credentials.map(auth::callbacks),
+            None,
+        )
         .map_err(|e| AppError::Git(format!("连接 {url} 失败：{e}")))?;
     // 引用列表要等握手（含鉴权）完成后才拿得到，因此读到它就说明凭据通过了
     let refs = connection
@@ -282,6 +305,61 @@ pub fn commit_all(
         }
     }
 
+    let parents: Vec<&git2::Commit> = parent.iter().collect();
+    let sig = signature(name, email)?;
+    let oid = repo
+        .commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+        .map_err(|e| AppError::Git(format!("提交失败：{e}")))?;
+    Ok(Some(oid))
+}
+
+/// 只暂存并提交指定路径（文件已删除时登记删除）。
+///
+/// 用于「只同步密钥」：即使同步目录里还有别的改动，也只把 `secrets.json`
+/// 放进这次提交，不把无关变更一起带走。无实际变化时返回 `None`。
+pub fn commit_paths(
+    repo: &Repository,
+    paths: &[&str],
+    message: &str,
+    name: &str,
+    email: &str,
+) -> AppResult<Option<Oid>> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| AppError::Git("同步仓库没有工作区".into()))?;
+    let mut index = repo
+        .index()
+        .map_err(|e| AppError::Git(format!("打开索引失败：{e}")))?;
+    for path in paths {
+        if workdir.join(path).exists() {
+            index
+                .add_path(Path::new(path))
+                .map_err(|e| AppError::Git(format!("暂存 {path} 失败：{e}")))?;
+        } else {
+            // 文件不存在（例如刚重置保险库）时登记删除；本来就不在索引里则忽略
+            let _ = index.remove_path(Path::new(path));
+        }
+    }
+    index
+        .write()
+        .map_err(|e| AppError::Git(format!("写入索引失败：{e}")))?;
+    let tree_id = index
+        .write_tree()
+        .map_err(|e| AppError::Git(format!("写入 tree 失败：{e}")))?;
+
+    let parent = match repo.head() {
+        Ok(head) => head.peel_to_commit().ok(),
+        Err(_) => None,
+    };
+    if let Some(parent) = &parent {
+        if parent.tree_id() == tree_id {
+            return Ok(None);
+        }
+    }
+
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|e| AppError::Git(format!("读取 tree 失败：{e}")))?;
     let parents: Vec<&git2::Commit> = parent.iter().collect();
     let sig = signature(name, email)?;
     let oid = repo
@@ -732,6 +810,37 @@ pub fn push(
     remote
         .push(&[refspec.as_str()], Some(&mut opts))
         .map_err(|e| AppError::Git(format!("推送 {remote_name}/{target} 失败：{e}")))
+}
+
+/// 读取远端分支上的某个文件内容；引用或文件不存在时返回 `None`。
+///
+/// 需要先 `fetch` 过该远端（`refs/remotes/{remote_name}/{branch}` 已更新）。
+pub fn read_remote_file(
+    repo: &Repository,
+    remote_name: &str,
+    branch: &str,
+    path: &str,
+) -> AppResult<Option<Vec<u8>>> {
+    let refname = format!("refs/remotes/{remote_name}/{branch}");
+    let Ok(reference) = repo.find_reference(&refname) else {
+        return Ok(None);
+    };
+    let commit = reference
+        .peel_to_commit()
+        .map_err(|e| AppError::Git(format!("读取远端分支失败：{e}")))?;
+    let tree = commit
+        .tree()
+        .map_err(|e| AppError::Git(format!("读取远端 tree 失败：{e}")))?;
+    let Ok(entry) = tree.get_path(Path::new(path)) else {
+        return Ok(None);
+    };
+    let object = entry
+        .to_object(repo)
+        .map_err(|e| AppError::Git(format!("读取远端文件失败：{e}")))?;
+    let blob = object
+        .as_blob()
+        .ok_or_else(|| AppError::Git(format!("远端 {path} 不是普通文件")))?;
+    Ok(Some(blob.content().to_vec()))
 }
 
 /// 远端是否已存在于仓库配置中。

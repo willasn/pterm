@@ -114,7 +114,7 @@ fn normalize_url(url: &str) -> &str {
 }
 
 /// 是否为 HTTP(S) 远端。SSH / scp 风格地址不适用用户名密码分支。
-fn is_http(url: &str) -> bool {
+pub fn is_http(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }

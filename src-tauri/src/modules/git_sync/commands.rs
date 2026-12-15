@@ -110,6 +110,40 @@ pub async fn git_sync_commit(
     blocking(move || sync.execute(req)).await
 }
 
+/// 一键同步连接引用的 SSH 私钥，与完整同步是两份独立的数据。
+///
+/// 只处理仓库里的 `ssh_keys.json`：整合远端、与本机私钥合并、把本机缺的写回
+/// `~/.ssh`（同名冲突交回前端逐个确认），再提交并推送，不导入配置、连接与片段。
+/// 同步前后端会先确认远端是私有仓库，公开仓库直接拒绝。
+#[tauri::command]
+pub async fn git_sync_secrets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<SyncOutcomeView> {
+    state.require_module(module_id::GIT_SYNC)?;
+    state.require_git_sync_license()?;
+    let sync = state.sync_context(app);
+    let req = SyncRequest {
+        op: Op::Secrets,
+        scope: SyncScope::All,
+        include_secrets: false,
+    };
+    blocking(move || sync.execute(req)).await
+}
+
+/// 用户在 SSH 私钥冲突里逐个选择「覆盖本机」后，把仓库里的对应私钥写回 `~/.ssh`。
+#[tauri::command]
+pub async fn git_sync_resolve_ssh_keys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    names: Vec<String>,
+) -> AppResult<usize> {
+    state.require_module(module_id::GIT_SYNC)?;
+    state.require_git_sync_license()?;
+    let sync = state.sync_context(app);
+    blocking(move || sync.resolve_ssh_keys(&names)).await
+}
+
 /// 工作区相对 HEAD 的 unified diff，供差异面板显示。
 #[tauri::command]
 pub async fn git_sync_diff(app: AppHandle, state: State<'_, AppState>) -> AppResult<String> {

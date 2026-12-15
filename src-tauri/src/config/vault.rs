@@ -278,6 +278,12 @@ impl Vault {
         }
     }
 
+    /// 取当前内存中的派生密钥，未解锁时报错。
+    fn require_key(&self) -> AppResult<[u8; KEY_LEN]> {
+        self.key
+            .ok_or_else(|| AppError::Vault("保险库未解锁，请先输入主密码".into()))
+    }
+
     /// 用内存中的密钥重新加密全部条目并落盘。
     fn persist(&mut self) -> AppResult<()> {
         let key = self
@@ -511,6 +517,27 @@ pub fn export_bytes() -> AppResult<Option<Vec<u8>>> {
 
 pub fn import_bytes(bytes: &[u8]) -> AppResult<ImportOutcome> {
     with(|v| v.import_bytes(bytes))
+}
+
+/// 用主密码派生的密钥加密任意字节（AES-256-GCM）。
+///
+/// 返回 `Sealed` 结构的 JSON 字节，供 Git 同步加密 SSH 私钥等附加数据复用同一套密钥。
+/// 需要先设置主密码并处于解锁状态。
+pub fn seal_bytes(plain: &[u8]) -> AppResult<Vec<u8>> {
+    with(|v| {
+        let key = v.require_key()?;
+        let sealed = seal(&key, plain)?;
+        serde_json::to_vec(&sealed).map_err(json_err)
+    })
+}
+
+/// 解密 [`seal_bytes`] 的产物。
+pub fn open_bytes(sealed: &[u8]) -> AppResult<Vec<u8>> {
+    with(|v| {
+        let key = v.require_key()?;
+        let sealed: Sealed = serde_json::from_slice(sealed).map_err(json_err)?;
+        open(&key, &sealed)
+    })
 }
 
 /// 用完整备份中的保险库无条件覆盖本机（覆盖恢复）。之后需输入备份时的主密码解锁。

@@ -21,6 +21,8 @@ import type { ConflictChoice, GitStatus, LicenseStatus, SyncOutcome } from "./ty
 export interface GitSyncState {
   enabled: boolean;
   busy: boolean;
+  /** 正在执行的操作类型，用于只让被点击的按钮显示忙碌文案 */
+  busyKind: "sync" | "secrets" | "resolve" | null;
   status: GitStatus | null;
   /** 上次同步返回、仍待用户决策的冲突文件；设置类冲突后端已自动以远端为准 */
   pendingConflicts: string[] | null;
@@ -36,6 +38,7 @@ export interface GitSyncState {
 const initialState: GitSyncState = {
   enabled: false,
   busy: false,
+  busyKind: null,
   status: null,
   pendingConflicts: null,
   open: false,
@@ -156,9 +159,13 @@ export async function activateLicense(key: string): Promise<boolean> {
   }
 }
 
-async function run(fn: () => Promise<SyncOutcome>): Promise<void> {
+async function run(
+  fn: () => Promise<SyncOutcome>,
+  kind: "sync" | "secrets" | "resolve" = "sync"
+): Promise<void> {
   if (state.busy) return;
-  setState({ busy: true });
+  setState({ busy: true, busyKind: kind });
+  let keyConflicts: string[] = [];
   try {
     const outcome = await fn();
     if (needsDecision(outcome && outcome.conflicts)) {
@@ -168,11 +175,45 @@ async function run(fn: () => Promise<SyncOutcome>): Promise<void> {
       setState({ pendingConflicts: null });
       toast((outcome && outcome.message) || "同步完成", "ok");
     }
+    keyConflicts = (outcome && outcome.ssh_key_conflicts) || [];
   } catch (err) {
     toast(errorText(err), "error");
   } finally {
-    setState({ busy: false });
+    setState({ busy: false, busyKind: null });
     await refresh();
+  }
+  if (keyConflicts.length) await resolveKeyConflicts(keyConflicts);
+}
+
+/**
+ * SSH 私钥冲突：逐个询问是否用仓库里的私钥覆盖本机。
+ *
+ * 只覆盖用户点了「覆盖本机」的那些；取消则剩余项一律保留本机。
+ */
+async function resolveKeyConflicts(names: string[]): Promise<void> {
+  const overwrite: string[] = [];
+  for (const name of names) {
+    const picked = await choose({
+      title: "SSH 私钥冲突",
+      message: `本机 ~/.ssh/${name} 已存在，且内容与仓库里的不同。是否用仓库里的私钥覆盖本机？`,
+      options: [
+        { value: "overwrite", label: "覆盖本机", desc: "用仓库里的私钥替换本机文件", kind: "primary" },
+        { value: "keep", label: "保留本机", desc: "不改动本机文件" },
+      ],
+      cancelText: "全部保留本机",
+    });
+    if (picked === null) break;
+    if (picked === "overwrite") overwrite.push(name);
+  }
+  if (!overwrite.length) {
+    toast("已保留本机 SSH 私钥", "info");
+    return;
+  }
+  try {
+    const count = await ipc.gitResolveSshKeys(overwrite);
+    toast(`已覆盖 ${count} 个 SSH 私钥`, "ok");
+  } catch (err) {
+    toast(errorText(err), "error");
   }
 }
 
@@ -186,6 +227,23 @@ export async function startSync(): Promise<void> {
   }
   // 不传 includeSecrets，后端按设置中的同步范围（git_sync_secrets）决定是否带上密文
   await run(() => ipc.gitSyncNow());
+}
+
+/**
+ * 一键同步连接引用的 SSH 私钥，与「同步」完全分开。
+ *
+ * 只处理 `ssh_keys.json`（主密码加密的私钥）：抓取远端条目、把本机缺的私钥写回
+ * `~/.ssh`（同名冲突逐个询问）、再推送本机合并结果；不导出/导入配置、连接与片段。
+ * 后端在同步前会确认远端是私有仓库，公开仓库直接报错。
+ */
+export async function syncSecrets(): Promise<void> {
+  if (state.busy) return;
+  if (state.license && !state.license.unlocked) {
+    toast(state.license.message || "Git 同步尚未激活", "warn");
+    await refreshLicense();
+    return;
+  }
+  await run(() => ipc.gitSyncSecrets(), "secrets");
 }
 
 /** 冲突决策：按数据域逐个让用户选择，随后一次提交给后端解决并推送。 */
@@ -220,7 +278,7 @@ export async function resolveConflicts(): Promise<void> {
     const outcome = (await ipc.gitResolve(connections, snippets)) as SyncOutcome;
     setState({ pendingConflicts: null });
     return outcome;
-  });
+  }, "resolve");
 }
 
 export function openPanel(): void {
