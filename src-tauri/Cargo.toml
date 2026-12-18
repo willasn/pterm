@@ -27,7 +27,9 @@ serde_yaml = "0.9"
 semver = "1"
 
 # SSH 核心
-ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+# openssl-on-win32：Windows 默认走 WinCNG 后端，不支持 curve25519/ecdh 和 ed25519/ecdsa 主机密钥，
+# 连不上只提供曲线类算法的 OpenSSH 9+/10+ 服务器
+ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
 # 本地终端：跨平台 PTY（Unix pty / Windows ConPTY）
 portable-pty = "0.8"
 
