@@ -25,7 +25,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::config::app_config::AppConfig;
 use crate::config::feature_flags::{module_id, FeatureFlags, GitRemoteConfig, PluggableModule, SyncScope};
-use crate::config::store::{secrets, SharedStore, SnippetRecord, StoredConnection};
+use crate::config::store::{
+    secrets, ssh_key_file_name, SharedStore, SnippetRecord, StoredConnection,
+};
 use crate::config::vault::{self, ImportOutcome};
 use crate::config::ConfigManager;
 use crate::error::{AppError, AppResult};
@@ -1166,8 +1168,20 @@ impl SyncContext {
     }
 
     fn export_connections(&self, dir: &Path) -> AppResult<()> {
-        // 密码 / passphrase 存在加密保险库（secrets.json），连接本身只带标记
-        let list = self.store.list_connections()?;
+        // 密码 / passphrase 存在加密保险库（secrets.json），连接本身只带标记。
+        // 私钥路径只同步文件名，各机按本机 ~/.ssh 前缀还原，避免跨平台路径互相覆盖。
+        let list: Vec<StoredConnection> = self
+            .store
+            .list_connections()?
+            .into_iter()
+            .map(|mut conn| {
+                conn.key_path = conn.key_path.as_deref().and_then(ssh_key_file_name);
+                if let Some(jump) = conn.jump.as_mut() {
+                    jump.key_path = jump.key_path.as_deref().and_then(ssh_key_file_name);
+                }
+                conn
+            })
+            .collect();
         write_json(&dir.join(FILE_CONNECTIONS), &list)
     }
 

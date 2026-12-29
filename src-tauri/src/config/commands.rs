@@ -169,6 +169,8 @@ pub fn save_connection(
         conn.jump = None;
         conn.key_path = None;
         conn.has_passphrase = false;
+    } else {
+        store::normalize_connection_key_paths(&mut conn);
     }
 
     if conn.name.trim().is_empty() {

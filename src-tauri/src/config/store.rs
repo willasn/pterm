@@ -56,6 +56,43 @@ pub fn default_protocol() -> String {
     PROTOCOL_SSH.to_string()
 }
 
+/// 私钥文件名只允许 `~/.ssh` 下的普通文件名，避免越出目录。
+pub fn is_safe_key_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+/// 从任意平台的私钥路径提取文件名（绝对路径、`~/.ssh/...`、纯文件名均可）。
+pub fn ssh_key_file_name(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit(['/', '\\']).next()?;
+    is_safe_key_file_name(name).then(|| name.to_string())
+}
+
+/// 把私钥路径归一化为 `~/.ssh/<文件名>`：前缀由各机自行展开，不再跨平台同步固定路径。
+pub fn normalize_ssh_key_path(path: &str) -> Option<String> {
+    ssh_key_file_name(path).map(|name| format!("~/.ssh/{name}"))
+}
+
+/// 归一化连接及其跳板机的私钥路径。
+pub fn normalize_connection_key_paths(c: &mut StoredConnection) {
+    if let Some(path) = c.key_path.as_deref() {
+        c.key_path = normalize_ssh_key_path(path);
+    }
+    if let Some(jump) = c.jump.as_mut() {
+        if let Some(path) = jump.key_path.as_deref() {
+            jump.key_path = normalize_ssh_key_path(path);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JumpRecord {
     pub host: String,
@@ -562,8 +599,15 @@ impl Store {
 /// 写入一条连接（INSERT ... ON CONFLICT）。由 [`Store::upsert_connection`] 与
 /// [`Store::replace_connections`] 共用，后者在事务里批量写入。
 fn write_connection(conn: &Connection, c: &StoredConnection) -> AppResult<()> {
+    let key_path = c.key_path.as_deref().and_then(normalize_ssh_key_path);
     let jump_json = match &c.jump {
-        Some(j) => Some(serde_json::to_string(j).map_err(|e| AppError::Other(e.to_string()))?),
+        Some(j) => {
+            let mut jump = j.clone();
+            if let Some(path) = jump.key_path.as_deref() {
+                jump.key_path = normalize_ssh_key_path(path);
+            }
+            Some(serde_json::to_string(&jump).map_err(|e| AppError::Other(e.to_string()))?)
+        }
         None => None,
     };
     conn.execute(
@@ -596,7 +640,7 @@ fn write_connection(conn: &Connection, c: &StoredConnection) -> AppResult<()> {
             c.protocol,
             c.domain,
             c.auth_kind,
-            c.key_path,
+            key_path,
             c.group_name,
             c.note,
             c.has_password as i64,
